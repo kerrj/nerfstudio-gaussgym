@@ -102,7 +102,7 @@ class SplatfactoModelConfig(ModelConfig):
     """threshold of scale for culling huge gaussians"""
     reset_alpha_every: int = 50
     """Every this many refinement steps, reset the alpha"""
-    densify_grad_thresh: float = 0.001
+    densify_grad_thresh: float = 0.0008
     """threshold of positional gradient norm for densifying gaussians"""
     use_absgrad: bool = True
     """Whether to use absgrad to densify gaussians, if False, will use grad rather than absgrad"""
