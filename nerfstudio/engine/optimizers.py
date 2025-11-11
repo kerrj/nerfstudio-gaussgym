@@ -61,6 +61,11 @@ class AdamOptimizerConfig(OptimizerConfig):
     weight_decay: float = 0
     """The weight decay to use."""
 
+@dataclass
+class SparseAdamOptimizerConfig(OptimizerConfig):
+    """Basic optimizer config with Adam"""
+
+    _target: Type = torch.optim.SparseAdam
 
 @dataclass
 class RAdamOptimizerConfig(OptimizerConfig):
@@ -169,6 +174,10 @@ class Optimizers:
                 grad_scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(self.parameters[param_group], max_norm)
             if any(any(p.grad is not None for p in g["params"]) for g in optimizer.param_groups):
+                if isinstance(optimizer, torch.optim.SparseAdam):
+                    with torch.no_grad():
+                        for param in optimizer.param_groups[0]["params"]:
+                            param.grad = param.grad.to_sparse()
                 grad_scaler.step(optimizer)
 
     def optimizer_step_all(self) -> None:

@@ -62,7 +62,7 @@ def resize_image(image: torch.Tensor, d: int):
     return tf.conv2d(image.permute(2, 0, 1)[:, None, ...], weight, stride=d).squeeze(1).permute(1, 2, 0)
 
 
-@torch_compile()
+
 def get_viewmat(optimized_camera_to_world):
     """
     function that converts c2w to gsplat world2camera matrix, using compile for some speed
@@ -86,27 +86,27 @@ class SplatfactoModelConfig(ModelConfig):
     """Splatfacto Model Config, nerfstudio's implementation of Gaussian Splatting"""
 
     _target: Type = field(default_factory=lambda: SplatfactoModel)
-    warmup_length: int = 500
+    warmup_length: int = 1000
     """period of steps where refinement is turned off"""
-    refine_every: int = 100
+    refine_every: int = 300
     """period of steps where gaussians are culled and densified"""
     resolution_schedule: int = 3000
     """training starts at 1/d resolution, every n steps this is doubled"""
     background_color: Literal["random", "black", "white"] = "random"
     """Whether to randomize the background color."""
-    num_downscales: int = 2
+    num_downscales: int = 3
     """at the beginning, resolution is 1/2^d, where d is this number"""
-    cull_alpha_thresh: float = 0.1
+    cull_alpha_thresh: float = 0.01
     """threshold of opacity for culling gaussians. One can set it to a lower value (e.g. 0.005) for higher quality."""
     cull_scale_thresh: float = 0.5
     """threshold of scale for culling huge gaussians"""
-    reset_alpha_every: int = 30
+    reset_alpha_every: int = 50
     """Every this many refinement steps, reset the alpha"""
-    densify_grad_thresh: float = 0.0008
+    densify_grad_thresh: float = 0.001
     """threshold of positional gradient norm for densifying gaussians"""
     use_absgrad: bool = True
     """Whether to use absgrad to densify gaussians, if False, will use grad rather than absgrad"""
-    densify_size_thresh: float = 0.01
+    densify_size_thresh: float = 0.001
     """below this size, gaussians are *duplicated*, otherwise split"""
     n_split_samples: int = 2
     """number of samples to split gaussians into"""
@@ -120,9 +120,9 @@ class SplatfactoModelConfig(ModelConfig):
     """stop culling/splitting at this step WRT screen size of gaussians"""
     random_init: bool = False
     """whether to initialize the positions uniformly randomly (not SFM points)"""
-    num_random: int = 50000
+    num_random: int = 10000
     """Number of gaussians to initialize if random init is used"""
-    random_scale: float = 10.0
+    random_scale: float = 3.0
     "Size of the cube to initialize random gaussians within"
     ssim_lambda: float = 0.2
     """weight of ssim loss"""
@@ -138,7 +138,7 @@ class SplatfactoModelConfig(ModelConfig):
     """
     output_depth_during_training: bool = False
     """If True, output depth during training. Otherwise, only output depth during evaluation."""
-    rasterize_mode: Literal["classic", "antialiased"] = "classic"
+    rasterize_mode: Literal["classic", "antialiased"] = "antialiased"
     """
     Classic mode of rendering will use the EWA volume splatting with a [0.3, 0.3] screen space blurring kernel. This
     approach is however not suitable to render tiny gaussians at higher or lower resolution than the captured, which
@@ -148,9 +148,15 @@ class SplatfactoModelConfig(ModelConfig):
     However, PLY exported with antialiased rasterize mode is not compatible with classic mode. Thus many web viewers that
     were implemented for classic mode can not render antialiased mode PLY properly without modifications.
     """
-    camera_optimizer: CameraOptimizerConfig = field(default_factory=lambda: CameraOptimizerConfig(mode="off"))
+    camera_optimizer: CameraOptimizerConfig = field(
+        default_factory=lambda: CameraOptimizerConfig(
+            mode="SO3xR3",
+            trans_l2_penalty=0.0,
+            rot_l2_penalty=0.0,
+        )
+    )
     """Config of the camera optimizer to use"""
-    use_bilateral_grid: bool = False
+    use_bilateral_grid: bool = True
     """If True, use bilateral grid to handle the ISP changes in the image space. This technique was introduced in the paper 'Bilateral Guided Radiance Field Processing' (https://bilarfpro.github.io/)."""
     grid_shape: Tuple[int, int, int] = (16, 16, 8)
     """Shape of the bilateral grid (X, Y, W)"""
@@ -158,7 +164,7 @@ class SplatfactoModelConfig(ModelConfig):
     """If True, apply color correction to the rendered images before computing the metrics."""
     strategy: Literal["default", "mcmc"] = "default"
     """The default strategy will be used if strategy is not specified. Other strategies, e.g. mcmc, can be used."""
-    max_gs_num: int = 1_000_000
+    max_gs_num: int = 2_500_000
     """Maximum number of GSs. Default to 1_000_000."""
     noise_lr: float = 5e5
     """MCMC samping noise learning rate. Default to 5e5."""
@@ -188,9 +194,23 @@ class SplatfactoModel(Model):
 
     def populate_modules(self):
         if self.seed_points is not None and not self.config.random_init:
-            means = torch.nn.Parameter(self.seed_points[0])  # (Location, Color)
+            means = self.seed_points[0]  # (Location, Color)
         else:
-            means = torch.nn.Parameter((torch.rand((self.config.num_random, 3)) - 0.5) * self.config.random_scale)
+            means = (torch.rand((self.config.num_random, 3)) - 0.5) * self.config.random_scale
+        
+        # Add random Gaussians positioned on upper hemisphere of a sphere
+        # Sample 2x and filter for z >= 0 to get ~10k in expectation
+        sphere_means = torch.randn((20_000, 3))
+        sphere_means = sphere_means / torch.norm(sphere_means, dim=-1, keepdim=True)
+        # Filter for upper hemisphere (z >= 0)
+        sphere_means = sphere_means[sphere_means[:, 2] >= 0]
+        # Scale by random_scale to create sphere of desired radius
+        sphere_means = sphere_means * self.config.random_scale
+        
+        # Concatenate sphere Gaussians with existing means
+        means = torch.cat([means, sphere_means], dim=0)
+        means = torch.nn.Parameter(means)
+        
         distances, _ = k_nearest_sklearn(means.data, 3)
         # find the average of the three nearest neighbors for each point and use that as the scale
         avg_dist = distances.mean(dim=-1, keepdim=True)
@@ -212,13 +232,21 @@ class SplatfactoModel(Model):
             else:
                 CONSOLE.log("use color only optimization with sigmoid activation")
                 shs[:, 0, :3] = torch.logit(self.seed_points[1] / 255, eps=1e-10)
-            features_dc = torch.nn.Parameter(shs[:, 0, :])
-            features_rest = torch.nn.Parameter(shs[:, 1:, :])
+            features_dc = shs[:, 0, :]
+            features_rest = shs[:, 1:, :]
+            # Add random colors for the sphere Gaussians (on same device as seed features)
+            num_sphere_gaussians = sphere_means.shape[0]
+            sphere_features_dc = torch.rand(num_sphere_gaussians, 3).cuda()
+            sphere_features_rest = torch.zeros((num_sphere_gaussians, dim_sh - 1, 3)).cuda()
+            features_dc = torch.cat([features_dc, sphere_features_dc], dim=0)
+            features_rest = torch.cat([features_rest, sphere_features_rest], dim=0)
+            features_dc = torch.nn.Parameter(features_dc)
+            features_rest = torch.nn.Parameter(features_rest)
         else:
             features_dc = torch.nn.Parameter(torch.rand(num_points, 3))
             features_rest = torch.nn.Parameter(torch.zeros((num_points, dim_sh - 1, 3)))
 
-        opacities = torch.nn.Parameter(torch.logit(0.1 * torch.ones(num_points, 1)))
+        opacities = torch.nn.Parameter(torch.logit(0.1* torch.ones(num_points, 1)))
         self.gauss_params = torch.nn.ParameterDict(
             {
                 "means": means,
